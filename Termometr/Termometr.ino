@@ -1,17 +1,19 @@
 /***********************************************************
-// Konfiguracja Blynk IoT Cloud
+   Konfiguracja Blynk IoT Cloud
 ************************************************************/
-#define BLYNK_TEMPLATE_ID "TMPL4CCpyI19S"
+#define BLYNK_TEMPLATE_ID   "TMPL4CCpyI19S"
 #define BLYNK_TEMPLATE_NAME "Termometr"
-#define BLYNK_AUTH_TOKEN   "M0zAG-YnWPr9FhX3R23YHlgzxggjAcIk"
-
+#define BLYNK_AUTH_TOKEN "REPLACE_WITH_YOUR_TOKEN"
+#include <string.h>
+#include "Packet.h"
+#include <Arduino.h>
 #define BLYNK_PRINT Serial
 #include <WiFi.h>
-#include <BlynkSimpleEsp32.h>
+#include <BlynkSimpleEsp32_SSL.h>
 #include <Preferences.h>
 
 /***********************************************************
-// Biblioteki sensorów i wyświetlacza
+   Biblioteki sensorów i wyświetlacza
 ************************************************************/
 #include <Wire.h>
 #include <Adafruit_BMP280.h>
@@ -19,228 +21,236 @@
 #include <TFT_eSPI.h>
 
 /***********************************************************
-// Biblioteka do obsługi 433 MHz
+   LoRa – RadioLib
+   TFT i LoRa na WSPÓLNEJ magistrali SPI (SCK=10, MOSI=1, MISO=4)
+   Rozróżnienie przez CS: TFT_CS=7 (User_Setup.h), LORA_CS=0
 ************************************************************/
-#include <RCSwitch.h>
+#include <SPI.h>
+#include <RadioLib.h>
 
 /***********************************************************
-// Biblioteka do zarządzania WiFi (WiFiManager)
+   WiFiManager
 ************************************************************/
 #include <WiFiManager.h>
+#include <time.h>
+#include "Checks.h"
 
 /***********************************************************
-// Obiekty czujników
-************************************************************/
-Adafruit_BMP280 bmp;
-Adafruit_AHTX0 aht; // AHT20
-
-/***********************************************************
-// Obiekt ekranu TFT
-************************************************************/
-TFT_eSPI tft = TFT_eSPI();
-
-/***********************************************************
-// Ustawienia I2C (SDA=20, SCL=21)
+   Piny I2C
 ************************************************************/
 #define SDA_PIN 20
 #define SCL_PIN 21
 
 /***********************************************************
-// Timery i zmienne globalne
+   Piny LoRa – MUSZĄ być takie same jak TFT (wspólna magistrala SPI)
+   SCK=10, MOSI=1 → rozgałęzione do TFT i LoRa
+   MISO=4         → tylko LoRa (TFT nie używa MISO)
+   CS=0           → tylko LoRa (TFT ma CS=7 w User_Setup.h)
 ************************************************************/
-BlynkTimer timer;
+static const int LORA_SCK  = 10;
+static const int LORA_MISO = 4;
+static const int LORA_MOSI = 1;
+static const int LORA_CS   = 0;
+static const int LORA_RST  = 3;
+static const int LORA_DIO0 = 2;
+
+// Parametry RF (muszą być IDENTYCZNE z nadajnikiem)
+static const float   LORA_FREQ_MHZ  = 868.0;
+static const float   LORA_BW_KHZ    = 125.0;
+static const int     LORA_SF        = 7;
+static const int     LORA_CR        = 5;
+static const uint8_t LORA_SYNCWORD  = 0x12;
+
+/***********************************************************
+   Obiekty
+************************************************************/
+Adafruit_BMP280 bmp;
+Adafruit_AHTX0  aht;
+TFT_eSPI        tft = TFT_eSPI();
+
+BlynkTimer  timer;
 Preferences prefs;
 WiFiManager wifiManager;
 
-// Zmienne na odczyty
-float g_tempAHT  = 0;  // Temp wewn. (AHT20)
-float g_humidity = 0;  // Wilgotnosc (AHT20)
-float g_pressure = 0;  // Cisnienie (BMP280)
-float g_tempDS   = 0;  // Temp zew. (RF)
-bool g_firstPacketReceived = false;  // flaga, czy odebrano kiedykolwiek pakiet
-float g_temp_offset = 0;
-
-float g_altitude = 355.0; // Wysokość n.p.m. zapisywana w Preferences
-
-// Odbiornik 433 MHz
-RCSwitch mySwitch = RCSwitch();
-#define RX_PIN 2
-
-// Czas ostatniego pakietu z RF
-unsigned long g_lastRFMillis = 0;  
-#define RF_TIMEOUT_MS 60000 // Po 60s bez nowego pakietu - "Brak połączenia"
-
-// Flaga do sygnalizacji, czy jest WiFi
-bool wifiConnected = false;
-bool blynkConnected = false;
+// LoRa używa domyślnego SPI – tego samego co TFT
+SX1276 radio = new Module(LORA_CS, LORA_DIO0, LORA_RST, RADIOLIB_NC);
+bool loraReady = false;
 
 /***********************************************************
-// Rysowanie statusu WiFi
+   Zmienne globalne
 ************************************************************/
+float g_tempAHT  = 0;
+float g_humidity = 0;
+float g_pressure = 0;
+float g_tempDS   = 0;
+float g_batteryVoltage = NAN;
+
+bool  g_firstPacketReceived = false;
+float g_temp_offset = 0;
+float g_altitude    = 355.0;
+
+unsigned long g_lastRFMillis = 0;
+
+
+// Only loop() accesses SPI, sensors and Preferences. The network task owns Blynk.
+struct Readings {
+  float indoor, humidity, pressure, outdoor, battery;
+  uint32_t received;
+  bool valid;
+};
+QueueHandle_t readings, altitudeUpdates, offsetUpdates;
+bool onlineMode = false;
+uint32_t radioAttempt = 0;
+uint32_t lastGoodRx = 0;
+
 void drawWifiStatus() {
   int16_t wifiX = 380;
   int16_t wifiY = 120;
 
   tft.setTextSize(3);
 
-  if (!wifiConnected) {
+  if (!onlineMode) {
+    tft.setCursor(wifiX, wifiY);
+    tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    tft.print("OFF");
+  } else if (WiFi.status() != WL_CONNECTED) {
     tft.setCursor(wifiX, wifiY);
     tft.setTextColor(TFT_RED, TFT_BLACK);
     tft.print("Brak");
-    tft.setCursor(wifiX, wifiY+24);
+    tft.setCursor(wifiX, wifiY + 24);
     tft.print("WiFi");
   } else {
     tft.setCursor(wifiX, wifiY);
-    tft.fillRect(wifiX, wifiY+24, 100, 24, TFT_BLACK);
+    tft.fillRect(wifiX, wifiY + 24, 100, 24, TFT_BLACK);
     tft.setTextColor(TFT_GREEN, TFT_BLACK);
     tft.print("WiFi");
   }
 }
 
 /***********************************************************
-// Obsługa zmiany wysokości oraz offestu temperatury z Blynk
+   Blynk
 ************************************************************/
 BLYNK_WRITE(V4) {
-  float newAltitude = param.asFloat();
-  g_altitude = newAltitude;
-
-  // Zapis w Preferences
-  prefs.begin("MojeUstawienia", false);
-  prefs.putFloat("altitude", newAltitude);
-  prefs.end();
-
-  Serial.print("Zapisano altitude w Preferences: ");
-  Serial.println(newAltitude);
+  float value;
+  if (parseSetting(param.asStr(), -500, 9000, value))
+    xQueueOverwrite(altitudeUpdates, &value);
 }
 
 BLYNK_WRITE(V5) {
-  float offset = param.asFloat();
-  g_temp_offset = offset;
+  float value;
+  if (parseSetting(param.asStr(), -10, 10, value))
+    xQueueOverwrite(offsetUpdates, &value);
+}
 
-  // Zapis w Preferences
-  prefs.begin("MojeUstawienia", false);
-  prefs.putFloat("temp_offset", offset);
-  prefs.end();
-
-  Serial.print("Zapisano offset w Preferences: ");
-  Serial.println(offset);
+void applySetting(QueueHandle_t queue, float &current, const char *key) {
+  float value;
+  if (xQueueReceive(queue, &value, 0) != pdTRUE || value == current) return;
+  current = value;
+  if (prefs.begin("MojeUstawienia", false)) {
+    prefs.putFloat(key, current);
+    prefs.end();
+  }
 }
 
 BLYNK_CONNECTED() {
-  Serial.println("Blynk połączony! Synchronizuję piny...");
-  Blynk.syncVirtual(V4);  // Synchronizacja wysokości
-  Blynk.syncVirtual(V5);  // Synchronizacja offsetu temperatury
-}
-/***********************************************************
-   Funkcja reInitBMP() i reInitAHT()
-************************************************************/
-bool reInitBMP() {
-  Serial.println("reInitBMP(): ponowna inicjalizacja BMP280...");
-  if (bmp.begin(0x76)) {
-    Serial.println("BMP280 ponownie ruszył na 0x76");
-    return true;
-  }
-  if (bmp.begin(0x77)) {
-    Serial.println("BMP280 ponownie ruszył na 0x77");
-    return true;
-  }
-  Serial.println("BMP280 nadal nie odpowiada!");
-  return false;
-}
-
-bool reInitAHT() {
-  Serial.println("reInitAHT(): ponowna inicjalizacja AHT20...");
-  if (aht.begin()) {
-    Serial.println("AHT20 ponownie ruszył!");
-    return true;
-  }
-  Serial.println("AHT20 nadal nie odpowiada!");
-  return false;
+  Serial.println("Blynk połączony – synchronizuję V4, V5");
+  Blynk.syncVirtual(V4);
+  Blynk.syncVirtual(V5);
 }
 
 /***********************************************************
-   Funkcja readSensors()
+   Re-init czujników
 ************************************************************/
-void readSensors() {
-  // --- AHT20 ---
-  sensors_event_t tempEvent, humidityEvent;
-  aht.getEvent(&tempEvent, &humidityEvent);
+bool ahtReady = false, bmpReady = false;
 
-  float newTemp = tempEvent.temperature;            
-  float newHum  = humidityEvent.relative_humidity;  
+bool initBmp() {
+  if (!bmp.begin(0x77) && !bmp.begin(0x76)) return false;
+  bmp.setSampling(Adafruit_BMP280::MODE_NORMAL, Adafruit_BMP280::SAMPLING_X1,
+                  Adafruit_BMP280::SAMPLING_X1, Adafruit_BMP280::FILTER_OFF,
+                  Adafruit_BMP280::STANDBY_MS_1000);
+  return true;
+}
 
-  // Zakres -50..+80 i 0..100%
-  if (newTemp < -50 || newTemp > 80 || newHum < 0 || newHum > 100) {
-    Serial.println("AHT20: Odczyt poza zakresem, reInitAHT...");
-    if (!reInitAHT()) {
-      Serial.println("AHT20: reInit nieudany, zostawiam starą wartość");
-      return;
-    } else {
-      aht.getEvent(&tempEvent, &humidityEvent);
-      newTemp = tempEvent.temperature;
-      newHum  = humidityEvent.relative_humidity;
-      if (newTemp < -50 || newTemp > 80 || newHum < 0 || newHum > 100) {
-        Serial.println("AHT20: wciaz poza zakresem po reInit");
-        return;
-      }
-    }
-  }
-  // UWAGA: w oryginale było odwrotnie (temp=humidity, hum=temperature),
-  // sprawdź, czy to zamierzona zamiana!
-  g_humidity = newTemp;
-  g_tempAHT  = newHum;
-
-  // --- BMP280 ---
-  float newPressure = bmp.readPressure() / 100.0;  // [hPa]
-  if (newPressure < 900 || newPressure > 1100) {
-    Serial.println("BMP280: Odczyt poza zakresem, reInitBMP...");
-    if (!reInitBMP()) {
-      Serial.println("BMP280: reInit nieudany, zostawiam starą wartość");
-      return;
-    } else {
-      newPressure = bmp.readPressure() / 100.0;
-      if (newPressure < 900 || newPressure > 1100) {
-        Serial.println("BMP280: nadal poza zakresem");
-        return;
-      }
-    }
-  }
-  // Używamy g_altitude z Preferences
-  g_pressure = bmp.seaLevelForAltitude(g_altitude, newPressure);
-
-  // --- RF (RCSwitch) ---
-if (mySwitch.available()) {
-  long rawValue = mySwitch.getReceivedValue(); 
-  mySwitch.resetAvailable();
-
-  // Zamiast 'receivedValue' używamy 'rawValue' (ta sama wartość),
-  // ale interpretujemy je jako 16-bit int ze znakiem:
-  if (rawValue != 0) {
-    int16_t signedValue = (int16_t) rawValue;
-    float newTempRF = (float)signedValue / 100.0; // Odtwarzamy temperaturę
-
-    if (newTempRF < -50 || newTempRF > 80) {
-      Serial.println("RF: Odczyt poza zakresem, ignoruje");
-    } else {
-      g_tempDS = newTempRF;
-      g_firstPacketReceived = true;
-      g_lastRFMillis = millis();
-
-      Serial.print("RF: Otrzymano wartosc = ");
-      Serial.println(rawValue);
-      Serial.print("Przeliczona temp zew = ");
-      Serial.println(g_tempDS);
-    }
+void readSensorsI2C() {
+  if (!ahtReady) ahtReady = aht.begin();
+  sensors_event_t humidity{}, temperature{};
+  if (ahtReady && aht.getEvent(&humidity, &temperature) &&
+      temperature.temperature >= -50 && temperature.temperature <= 80 &&
+      humidity.relative_humidity >= 0 && humidity.relative_humidity <= 100) {
+    g_tempAHT = temperature.temperature;
+    g_humidity = humidity.relative_humidity;
   } else {
-    Serial.println("RF: Kod 0 (niezidentyfikowany).");
+    ahtReady = false;
+    g_tempAHT = g_humidity = NAN;
   }
-
+  if (!bmpReady) bmpReady = initBmp();
+  float p = bmpReady ? bmp.readPressure() / 100.0f : NAN;
+  bmpReady = p >= 900 && p <= 1100;
+  g_pressure = bmpReady ? bmp.seaLevelForAltitude(g_altitude, p) : NAN;
 }
 
+bool freshPacket() {
+  return g_firstPacketReceived && isFresh(millis(), g_lastRFMillis);
+}
+
+void initRadio() {
+  radioAttempt = millis();
+  int st = radio.begin(LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR, LORA_SYNCWORD);
+  Serial.printf("LoRa begin: %d\n", st);
+  if (st == RADIOLIB_ERR_NONE) st = radio.startReceive();
+  loraReady = st == RADIOLIB_ERR_NONE;
+  if (loraReady) lastGoodRx = millis();
+  else Serial.printf("LoRa RX error: %d\n", st);
+}
+
+void pollLoraOnce() {
+  uint32_t now = millis();
+  if (g_firstPacketReceived && !isFresh(now, g_lastRFMillis)) g_firstPacketReceived = false;
+  if (!loraReady) {
+    if (now - radioAttempt >= 15000UL) initRadio();
+    return;
+  }
+
+  if (digitalRead(LORA_DIO0) == LOW) {
+    if (now - lastGoodRx > 180000UL) initRadio();
+    return;
+  }
+
+
+  String msg;
+  int st = radio.readData(msg);
+
+  if (st == RADIOLIB_ERR_NONE && msg.length() > 0) {
+    Serial.print("LoRa odebrano: ");
+    Serial.println(msg);
+    Serial.print("RSSI: ");
+    Serial.print(radio.getRSSI());
+    Serial.print(" dBm, SNR: ");
+    Serial.print(radio.getSNR());
+    Serial.println(" dB");
+
+    long temp, mv;
+    if (parsePacket(msg.c_str(), temp, mv)) {
+      g_tempDS = temp / 100.0f;
+      g_batteryVoltage = mv ? mv / 1000.0f : NAN;
+      g_firstPacketReceived = true;
+      g_lastRFMillis = lastGoodRx = millis();
+    }
+  } else if (st != RADIOLIB_ERR_NONE) {
+    Serial.print("LoRa readData błąd: ");
+    Serial.println(st);
+  }
+
+  int rx = radio.startReceive();
+  if (rx != RADIOLIB_ERR_NONE) {
+    Serial.printf("LoRa restart failed: %d\n", rx);
+    radioAttempt = millis();
+    loraReady = false;
+  }
 }
 
 /***********************************************************
-   Funkcja drawStaticLabels()
+   TFT – etykiety statyczne
 ************************************************************/
 void drawStaticLabels() {
   tft.fillScreen(TFT_BLACK);
@@ -258,216 +268,219 @@ void drawStaticLabels() {
 }
 
 /***********************************************************
-   Funkcja updateDynamicData()
+   TFT – dane dynamiczne
 ************************************************************/
-void updateDynamicData() {
-  int valueX = 1;      
-  int yTemp = 60;      
-  int yHum  = 60;      
-  int yPres = 160;     
-  int yTempZew = 260;  
-  int w = 150, h = 40; 
+void drawBatteryStatus() {
+  const int x = 245;
+  const int y = 120;
+  tft.fillRect(x, y, 130, 24, TFT_BLACK);
+  tft.setTextSize(3);
+  tft.setCursor(x, y);
 
-  // Czyścimy tylko obszary z dynamicznymi danymi
-  tft.fillRect(valueX, yTemp,    w, h, TFT_BLACK);
-  tft.fillRect(valueX, yHum,     w, h, TFT_BLACK);
-  tft.fillRect(valueX, yPres,    w, h, TFT_BLACK);
-  tft.fillRect(valueX, yTempZew, w, h, TFT_BLACK);
+  if (isnan(g_batteryVoltage) || !freshPacket()) {
+    tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    tft.print("--.--V");
+    return;
+  }
+
+  uint16_t color = g_batteryVoltage >= 3.6f ? TFT_GREEN :
+                   g_batteryVoltage >= 3.3f ? TFT_YELLOW : TFT_RED;
+  tft.setTextColor(color, TFT_BLACK);
+  tft.printf("%.2fV", g_batteryVoltage);
+}
+
+void updateDynamicData() {
+  int valueX   = 1;
+  int yTemp    = 60;
+  int yHum     = 60;
+  int yPres    = 160;
+  int yTempZew = 260;
+  int h        = 40;
+
+  tft.fillRect(valueX, yTemp,    220, h, TFT_BLACK);
+  tft.fillRect(230,    yHum,     250, h, TFT_BLACK);
+  tft.fillRect(valueX, yPres,    300, h, TFT_BLACK);
+  tft.fillRect(valueX, yTempZew, 420, h, TFT_BLACK);
 
   tft.setTextSize(4);
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
 
-  // AHT20
   tft.setCursor(valueX, yTemp);
-  tft.printf("%.2f ÷C", g_tempAHT + g_temp_offset);
+  if (ahtReady) tft.printf("%.2f C", g_tempAHT + g_temp_offset);
+  else tft.print("--");
 
   tft.setCursor(230, yHum);
-  tft.printf("%.1f %%", g_humidity);
+  if (ahtReady) tft.printf("%.1f %%", g_humidity);
+  else tft.print("--");
 
-  // BMP280
   tft.setCursor(valueX, yPres);
-  tft.printf("%.0f hPa", g_pressure);
+  if (bmpReady) tft.printf("%.0f hPa", g_pressure);
+  else tft.print("--");
 
-  // RF
   tft.setCursor(valueX, yTempZew);
-  unsigned long now = millis();
-  if (!g_firstPacketReceived) {
+  if (!freshPacket()) {
     tft.setTextColor(TFT_RED, TFT_BLACK);
     tft.print("Brak polaczenia");
     tft.setTextColor(TFT_WHITE, TFT_BLACK);
   } else {
-    if ((now - g_lastRFMillis) > RF_TIMEOUT_MS) {
-      tft.setTextColor(TFT_RED, TFT_BLACK);
-      tft.print("Brak polaczenia");
-      tft.setTextColor(TFT_WHITE, TFT_BLACK);
-    } else {
-      tft.printf("%.2f ÷C               ", g_tempDS);
+    tft.printf("%.2f C", g_tempDS);
+  }
+
+  drawBatteryStatus();
+  drawWifiStatus();
+}
+
+void updateTFT() {
+  if (onlineMode) {
+    applySetting(altitudeUpdates, g_altitude, "altitude");
+    applySetting(offsetUpdates, g_temp_offset, "temp_offset");
+  }
+  readSensorsI2C();
+  updateDynamicData();
+  if (onlineMode) {
+    Readings data{g_tempAHT + g_temp_offset, g_humidity, g_pressure,
+                  g_tempDS, g_batteryVoltage, g_lastRFMillis, freshPacket()};
+    xQueueOverwrite(readings, &data);
+  }
+}
+
+void sendDataBlynk() {
+  Readings data;
+  if (xQueuePeek(readings, &data, 0) != pdTRUE) return;
+  if (isfinite(data.humidity)) Blynk.virtualWrite(V0, data.humidity);
+  if (isfinite(data.indoor)) Blynk.virtualWrite(V1, data.indoor);
+  if (isfinite(data.pressure)) Blynk.virtualWrite(V3, data.pressure);
+  if (data.valid && isFresh(millis(), data.received)) {
+    Blynk.virtualWrite(V2, data.outdoor);
+    if (isfinite(data.battery)) Blynk.virtualWrite(V6, data.battery);
+  }
+}
+
+// DNS, TLS and WiFiManager can wait without holding up the display or LoRa.
+void networkTask(void *) {
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin();
+  wifiManager.setConfigPortalBlocking(false);
+  wifiManager.setSaveConnectTimeout(10);
+  wifiManager.setConfigPortalTimeout(180);
+  Blynk.config(BLYNK_AUTH_TOKEN);
+  uint32_t wifiAttempt = millis(), portalStart = 0;
+  uint32_t cloudAttempt = 0, lastUpload = 0;
+  bool portalOffered = false, hadWifi = false, firstUpload = true;
+  char password[17];
+
+  for (;;) {
+    delay(25);
+    uint32_t now = millis();
+    if (wifiManager.getConfigPortalActive()) {
+      if (now - portalStart >= 180000UL || WiFi.status() == WL_CONNECTED) {
+        wifiManager.stopConfigPortal();
+        wifiAttempt = now;
+      } else {
+        wifiManager.process();
+        continue;
+      }
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+      if (hadWifi) {
+        hadWifi = false;
+        Blynk.disconnect();
+        wifiAttempt = now;
+      }
+      if (now - wifiAttempt >= 30000UL) {
+        wifiAttempt = now;
+        if (!portalOffered) {
+          portalOffered = true;
+          portalStart = now;
+          snprintf(password, sizeof(password), "%08lx%08lx",
+                   (unsigned long)esp_random(), (unsigned long)esp_random());
+          Serial.printf("Termometr_AP (180s), password: %s\n", password);
+          wifiManager.startConfigPortal("Termometr_AP", password);
+        } else {
+          WiFi.reconnect();
+        }
+      }
+      continue;
+    }
+    if (!hadWifi) {
+      hadWifi = true;
+      portalOffered = true;
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      cloudAttempt = now - 30000UL;
+    }
+    if (time(nullptr) < 1704067200) continue;
+    if (!Blynk.connected()) {
+      if (now - cloudAttempt < 30000UL) continue;
+      bool ok = Blynk.connect(5000);
+      cloudAttempt = millis();
+      if (!ok) continue;
+      firstUpload = true;
+      lastUpload = millis();
+    }
+    Blynk.run();
+    if (Blynk.connected() && millis() - lastUpload >= (firstUpload ? 5000UL : 300000UL)) {
+      sendDataBlynk();
+      firstUpload = false;
+      lastUpload = millis();
     }
   }
-  drawWifiStatus();
-  Serial.println("Dynamic data zaktualizowane");
 }
 
-/***********************************************************
-   Funkcja updateTFT()
-************************************************************/
-void updateTFT() {
-  readSensors();
-  updateDynamicData();
-}
-
-/***********************************************************
-   Funkcja sendDataBlynk()
-************************************************************/
-void sendDataBlynk() {
-  readSensors();
-  Blynk.virtualWrite(V1, g_tempAHT + g_temp_offset); 
-  Blynk.virtualWrite(V0, g_humidity);
-  Blynk.virtualWrite(V3, g_pressure);
-  Blynk.virtualWrite(V2, g_tempDS);
-  Serial.println("Dane wyslane do Blynk");
-}
-
-/***********************************************************
-   Funkcja setup()
-************************************************************/
 void setup() {
   Serial.begin(115200);
-  delay(1000);
+  delay(500);
 
-  // [1] Wczytanie altitude z Preferences
+  // ==== Preferences ====
   prefs.begin("MojeUstawienia", false);
-  float storedAlt = prefs.getFloat("altitude", 355.0);
-  float storedOffset = prefs.getFloat("temp_offset", 0.0);
+  g_altitude    = prefs.getFloat("altitude",    355.0);
+  g_temp_offset = prefs.getFloat("temp_offset", 0.0);
   prefs.end();
-  g_altitude    = storedAlt;
-  g_temp_offset = storedOffset;
-  Serial.print("Wczytano altitude z Preferences: ");
-  Serial.println(g_altitude);
+  if (!isfinite(g_altitude) || g_altitude < -500 || g_altitude > 9000) g_altitude = 355;
+  if (!isfinite(g_temp_offset) || fabsf(g_temp_offset) > 10) g_temp_offset = 0;
+  Serial.printf("Preferences: altitude=%.1f, offset=%.2f\n", g_altitude, g_temp_offset);
 
-  // [2] Inicjalizacja I2C i czujników
+  // ==== I2C + czujniki ====
   Wire.setPins(SDA_PIN, SCL_PIN);
   Wire.begin();
 
-  if (!aht.begin()) {
-    Serial.println("Nie udalo sie zainicjowac AHT20!");
-  }
-  if (!bmp.begin(0x76)) {
-    Serial.println("BMP280 nie znaleziony na 0x76, proba 0x77...");
-    if (!bmp.begin(0x77)) {
-      Serial.println("BMP280 nie znaleziony. STOP");
-    }
-  }
-  bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
-                  Adafruit_BMP280::SAMPLING_X1,
-                  Adafruit_BMP280::SAMPLING_X1,
-                  Adafruit_BMP280::FILTER_OFF,
-                  Adafruit_BMP280::STANDBY_MS_1000);
+  // Deselect both SPI devices before starting the bus.
+  pinMode(TFT_CS, OUTPUT);
+  digitalWrite(TFT_CS, HIGH);
+  pinMode(LORA_CS, OUTPUT);
+  digitalWrite(LORA_CS, HIGH);
+  SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
 
-  // RCSwitch
-  mySwitch.enableReceive(RX_PIN);
-  mySwitch.setProtocol(1);
-  mySwitch.setPulseLength(350);
-  Serial.println("Odbiornik RF na pinie: " + String(RX_PIN));
+  // ==== LoRa ====
+  Serial.println("Init LoRa...");
 
-  // [3] Inicjalizacja TFT i jednorazowe odświeżenie ekranu
+  pinMode(LORA_DIO0, INPUT);
+
+  initRadio();
+
+  // ==== TFT – inicjalizacja PO LoRa ====
+  Serial.println("TFT init...");
   tft.init();
   tft.setRotation(1);
-  drawStaticLabels(); 
+  drawStaticLabels();
   updateTFT();
+  Serial.println("TFT OK");
 
-  // [4] Ręczna próba starej sieci WiFi (60s), w sposób NIEblokujący pętli setup
-  //    - najprościej: "blokująca" pętla z krótkim delay i updateTFT
-  //    - ALBO start WiFi i w pętli 60s sprawdzanie statusu, ale to wciąż w setup
-  //    - jeśli chcesz w loop() odświeżać, musisz tam przenieść logikę czekania
-  //    - tu pokazuję "pół-blokującą" pętlę z krótkim delay, by zachować minimalne odświeżanie
-  delay(5000);
-  WiFi.mode(WIFI_STA);
+  timer.setInterval(200L, pollLoraOnce);
+  timer.setInterval(3000L, updateTFT);
 
-  bool oldWifiConnected = false;
-  unsigned long startMillis = millis();
-  Serial.println("Proba laczenia z poprzednia siecia przez 60s...");
-  while (millis() - startMillis < 60000) {
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.println("Polaczono z poprzednia siecia WiFi!");
-      oldWifiConnected = true;
-      wifiConnected = true;
-      break;
-    }
-    else   WiFi.begin(); // używa zapamiętanych danych (NVS)
-    // Krótka pauza
-    delay(100);
-    // Ewentualne drobne odświeżenie
-    updateTFT();
+  if (tokenConfigured(BLYNK_AUTH_TOKEN)) {
+    readings = xQueueCreate(1, sizeof(Readings));
+    altitudeUpdates = xQueueCreate(1, sizeof(float));
+    offsetUpdates = xQueueCreate(1, sizeof(float));
+    onlineMode = readings && altitudeUpdates && offsetUpdates &&
+        xTaskCreate(networkTask, "network", 12288, nullptr, 1, nullptr) == pdPASS;
+    if (!onlineMode) Serial.println("Network task unavailable, local mode");
   }
-
-  // [5] Jesli brak polaczenia -> WiFiManager w trybie nieblokujacym
-  if (!oldWifiConnected) {
-    Serial.println("Nie udalo sie polaczyc w 60s -> uruchamiam WiFiManager AP");
-    
-    // Tworzymy WiFiManager w trybie nieblokującym
-    wifiManager.setConfigPortalBlocking(false); 
-    // (opcjonalnie) wifiManager.setConfigPortalTimeout(120); // AP np. 120s
-    wifiManager.startConfigPortal("Termometr_AP"); 
-    // Nie sprawdzamy wyniku, bo w trybie nieblokujacym i tak "autoConnect" by nie mialo sensu
-    wifiConnected = false;
-  }
-
-  // [6] Jesli polaczylismy sie do starej sieci, start Blynk
-  if (wifiConnected) {
-    Blynk.begin(BLYNK_AUTH_TOKEN, WiFi.SSID().c_str(), WiFi.psk().c_str());
-    if (Blynk.connected()) {
-      blynkConnected = true;
-      Serial.println("Blynk polaczony!");
-    } else {
-      Serial.println("WiFi jest, ale Blynk sie nie polaczyl. Kontynuujemy offline");
-    }
-  }
-
-  // [7] Ustawiamy timery (co 3s updateTFT, co 5min Blynk)
-  timer.setInterval(3000L, updateTFT);      
-  timer.setInterval(300000L, sendDataBlynk); 
-
-  Serial.println("SETUP zakonczony");
+  Serial.println(onlineMode ? "Network enabled" : "Local mode");
 }
 
-/***********************************************************
-   Funkcja loop()
-************************************************************/
 void loop() {
-  // Jesli WiFiManager AP jest aktywne, to .process() je obsługuje w tle
-  wifiManager.process(); 
-
-  // Sprawdzamy status WiFi w każdej pętli
-  if (wifiManager.getConfigPortalActive()) {
-    // AP jest aktywne, czekamy na konfiguracje
-    // Ekran sie odswieza bo nic nie jest blokowane
-    wifiConnected = false;
-  } else {
-    // AP nie jest aktywne
-    if (WiFi.status() == WL_CONNECTED) {
-      // Jesli polaczone, a jeszcze nie oznaczylismy
-      if (!wifiConnected) {
-        Serial.println("Skonfigurowano nowa siec, polaczono WiFi!");
-        wifiConnected = true;
-        // Start Blynk, jesli jeszcze nie
-        if (!blynkConnected) {
-          Blynk.begin(BLYNK_AUTH_TOKEN, WiFi.SSID().c_str(), WiFi.psk().c_str());
-          if (Blynk.connected()) {
-            blynkConnected = true;
-            Serial.println("Blynk polaczony!");
-          } else {
-            Serial.println("Blynk sie nie polaczyl!");
-          }
-        }
-      }
-    } else {
-      // Brak polaczenia
-      wifiConnected = false;
-    }
-  }
-  if (wifiConnected) {
-    Blynk.run();
-  }
   timer.run();
+  delay(2);
 }

@@ -1,154 +1,76 @@
-#include <RCSwitch.h>
+#include <Arduino.h>
+#include <SPI.h>
+#include <RadioLib.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include "driver/gpio.h"
+#include <esp_sleep.h>
 
-/* =======================
-   KONFIGURACJA PINÓW
-   ======================= */
-#define LED_PIN        2
-#define TX_DATA_PIN    4      // DATA RF 433 MHz
-#define TX_ENABLE_PIN  16     // ENABLE RF 
-#define ONE_WIRE_BUS   17      // DS18B20
+constexpr int ONE_WIRE_BUS = 17;
+constexpr int BATTERY_PIN = 34;
+constexpr float BATTERY_FACTOR = 2.0f;  // 100k / 100k divider
+constexpr uint64_t SLEEP_SECONDS = 60;
+constexpr bool DEBUG_MODE = false;
 
-/* =======================
-   KONFIGURACJA SYSTEMU
-   ======================= */
-#define DEBUG_MODE false              
-#define SLEEP_TIME_SECONDS 30         
-
-/* =======================
-   OBIEKTY
-   ======================= */
-RCSwitch mySwitch;
+constexpr int LORA_SCK = 18, LORA_MISO = 19, LORA_MOSI = 23;
+constexpr int LORA_CS = 5, LORA_RST = 14, LORA_DIO0 = 26;
 OneWire oneWire(ONE_WIRE_BUS);
 DallasTemperature sensors(&oneWire);
+Module loraModule(LORA_CS, LORA_DIO0, LORA_RST, RADIOLIB_NC);
+SX1276 radio(&loraModule);
 
-/* =======================
-   SETUP
-   ======================= */
-void setup() {
-  Serial.begin(115200);
-  pinMode(2, OUTPUT);
-  digitalWrite(2, HIGH);   // HIGH = LED ZGASZONA (bo LED do VCC)
-  gpio_hold_en(GPIO_NUM_2);
-  delay(1500);
-
-  Serial.printf("reset_reason=%d, wakeup_cause=%d\n",
-              (int)esp_reset_reason(),
-              (int)esp_sleep_get_wakeup_cause());
-  Serial.println("\n\n--- START ESP32 RF TEMP ---");
-
-  /* LED */
-  // pinMode(LED_PIN, OUTPUT);
-  // digitalWrite(LED_PIN, LOW);
-
-  /* ENABLE RF – NA START WYŁĄCZONY */
-  pinMode(TX_ENABLE_PIN, OUTPUT);
-  digitalWrite(TX_ENABLE_PIN, LOW);
-
-  /* DAJ ESP CZAS NA STABILIZACJĘ */
-  delay(2000);
-
-  /* INICJALIZACJA DS18B20 */
-  Serial.println("Init DS18B20...");
-  sensors.begin();
-  delay(500);
-
-  int deviceCount = sensors.getDeviceCount();
-  Serial.print("DS18B20 count: ");
-  Serial.println(deviceCount);
-
-  if (deviceCount == 0) {
-    Serial.println("BŁĄD: Brak czujnika DS18B20!");
-    // blinkLED(5);
+long readBatteryMv() {
+  analogReadMilliVolts(BATTERY_PIN);
+  delay(10);
+  uint32_t sum = 0;
+  for (int i = 0; i < 16; ++i) {
+    sum += analogReadMilliVolts(BATTERY_PIN);
+    delay(5);
   }
-
-  /* WŁĄCZENIE RF PO STABILIZACJI */
-  Serial.println("Włączam RF...");
-  digitalWrite(TX_ENABLE_PIN, HIGH);
-  delay(200);
-
-  mySwitch.enableTransmit(TX_DATA_PIN);
-  mySwitch.setProtocol(1);
-  mySwitch.setPulseLength(350);
-
-  Serial.println("RF gotowy");
-
-  /* JEDEN CYKL */
-  sendTemperature();
-
-  if (DEBUG_MODE) {
-    Serial.println("TRYB DEBUG – brak deep sleep");
-  } else {
-    goToSleep();
-  }
+  float adcMv = sum / 16.0f;
+  Serial.printf("ADC: %.3f V\n", adcMv / 1000.0f);
+  return lroundf(adcMv * BATTERY_FACTOR);
 }
 
-/* =======================
-   LOOP
-   ======================= */
-void loop() {
-  if (DEBUG_MODE) {
-    delay(5000);
-    sendTemperature();
-  }
-}
-
-/* =======================
-   FUNKCJE
-   ======================= */
-void sendTemperature() {
-  Serial.println("Pobieram temperaturę...");
-
+void sendReading() {
+  long batteryMv = readBatteryMv();
   sensors.requestTemperatures();
-  delay(750);
-
-  float tempC = sensors.getTempCByIndex(0);
-
-  if (tempC == DEVICE_DISCONNECTED_C || tempC == 85.0) {
-    Serial.println("BŁĄD ODCZYTU DS18B20");
-    // blinkLED(3);
+  float temp = sensors.getTempCByIndex(0);
+  if (!isfinite(temp) || temp < -50 || temp > 80) {
+    Serial.println("DS18B20 read failed");
     return;
   }
-
-  long tempToSend = (long)(tempC * 100);
-
-  Serial.print("Temp: ");
-  Serial.print(tempC);
-  Serial.print(" °C  |  TX: ");
-  Serial.println(tempToSend);
-
-  /* TRANSMISJA */
-  for (int i = 0; i < 10; i++) {
-    mySwitch.send(tempToSend, 24);
-    delay(200);
-  }
-
-  Serial.println("TX DONE");
+  char packet[40];
+  snprintf(packet, sizeof(packet), "TEMP=%ld;BAT=%ld",
+           lroundf(temp * 100.0f), batteryMv);
+  Serial.printf("TX: %s\n", packet);
+  String msg(packet);
+  int state = radio.transmit(msg);
+  Serial.printf("TX status: %d\n", state);
 }
 
-/* =======================
-   DEEP SLEEP
-   ======================= */
-void goToSleep() {
-  Serial.println("Wyłączam RF i idę spać...");
-  digitalWrite(TX_ENABLE_PIN, LOW);
-  Serial.flush();
+void setup() {
+  Serial.begin(115200);
+  Serial.printf("Reset: %d, wake: %d\n", (int)esp_reset_reason(),
+                (int)esp_sleep_get_wakeup_cause());
+  analogReadResolution(12);
+  analogSetPinAttenuation(BATTERY_PIN, ADC_11db);
+  sensors.begin();
+  SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
+}
 
-  esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_TIME_SECONDS * 1000000ULL);
-  gpio_hold_en(GPIO_NUM_2);
+void loop() {
+  // MHz, kHz, SF, coding rate denominator, sync word, dBm
+  int state = radio.begin(868.0, 125.0, 7, 5, 0x12, 10);
+  Serial.printf("LoRa begin: %d\n", state);
+  if (state == RADIOLIB_ERR_NONE) {
+    sendReading();
+    if (radio.sleep() != RADIOLIB_ERR_NONE) Serial.println("Radio sleep failed");
+  }
+  Serial.flush();
+  if (DEBUG_MODE) {
+    delay(5000);
+    return;
+  }
+  esp_sleep_enable_timer_wakeup(SLEEP_SECONDS * 1000000ULL);
   esp_deep_sleep_start();
 }
-
-/* =======================
-   LED ERROR
-   ======================= */
-// void blinkLED(int times) {
-//   for (int i = 0; i < times; i++) {
-//     digitalWrite(LED_PIN, HIGH);
-//     delay(200);
-//     digitalWrite(LED_PIN, LOW);
-//     delay(200);
-//   }
-// }
