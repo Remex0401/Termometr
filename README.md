@@ -82,3 +82,6 @@ V4 and V5 are synced on connection and saved locally. Check both values before c
 [Case](Thermometer_case.stl) · [Rear panel](Back_clossing_panel.stl)
 
 ![Original project illustration](https://github.com/user-attachments/assets/866dac20-b533-4d30-ba3f-3720d1d2d021)
+<img width="1330" height="1260" alt="image" src="https://github.com/user-attachments/assets/f6f764ff-a7cf-4e46-a3f3-cb5df6358e8d" />
+
+
